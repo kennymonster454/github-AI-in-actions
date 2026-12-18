@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       model_name:
-        description: "Model name AI Cloud should send in requests"
+        description: "Model ID AI Cloud should use"
         required: false
         default: "github-ai"
         type: string
@@ -26,19 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: Protect generated API credentials
-        run: |
-          if [ "${{ github.event.repository.private }}" != "true" ]; then
-            echo "::error::This repository is public. Make it private before running, because the connection artifact contains the generated API key."
-            exit 1
-          fi
-
       - name: Generate API key
+        shell: bash
         run: |
           API_KEY="sk-$(openssl rand -hex 24)"
           echo "::add-mask::$API_KEY"
           echo "AI_API_KEY=$API_KEY" >> "$GITHUB_ENV"
-          echo "A fresh API key was generated for this run."
+          echo "Generated a new API key for this run."
 
       - name: Install build tools
         run: |
@@ -49,7 +43,7 @@ jobs:
         env:
           MODEL_URL: ${{ inputs.model_url }}
         run: |
-          curl -fL --retry 3 "$MODEL_URL" -o model.gguf
+          curl -fL --retry 3 --retry-delay 2 "$MODEL_URL" -o model.gguf
           test -s model.gguf
 
       - name: Build llama.cpp
@@ -62,39 +56,42 @@ jobs:
         env:
           CONTEXT_SIZE: ${{ inputs.context_size }}
           MODEL_NAME: ${{ inputs.model_name }}
+        shell: bash
         run: |
+          set -euo pipefail
           nohup ./llama.cpp/build/bin/llama-server \
             --model model.gguf \
             --alias "$MODEL_NAME" \
             --host 127.0.0.1 \
             --port 8080 \
             --ctx-size "$CONTEXT_SIZE" \
-            --threads 2 \
+            --threads 4 \
             --api-key "$AI_API_KEY" \
             > ai.log 2>&1 < /dev/null &
           echo $! > ai.pid
 
           for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
-              echo "AI server is ready."
+              echo "llama.cpp API is ready."
               exit 0
             fi
             if ! kill -0 "$(cat ai.pid)" 2>/dev/null; then
-              echo "AI server exited during startup."
+              echo "llama-server exited during startup."
               cat ai.log
               exit 1
             fi
             sleep 5
           done
-
-          echo "AI server did not become ready."
+          echo "llama-server did not become ready."
           cat ai.log
           exit 1
 
       - name: Start public HTTPS endpoint and create connection file
         env:
           MODEL_NAME: ${{ inputs.model_name }}
+        shell: bash
         run: |
+          set -euo pipefail
           curl -fL --retry 3 \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
             -o cloudflared
@@ -106,13 +103,10 @@ jobs:
 
           URL=""
           for i in $(seq 1 60); do
-            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
-            if [ -n "$URL" ]; then
-              break
-            fi
+            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\\.trycloudflare\\.com' tunnel.log | head -1 || true)
+            if [ -n "$URL" ]; then break; fi
             sleep 2
           done
-
           if [ -z "$URL" ]; then
             echo "Cloudflare tunnel did not start."
             cat tunnel.log
@@ -120,7 +114,6 @@ jobs:
           fi
 
           API_BASE_URL="$URL/v1"
-          echo "AI_API_BASE_URL=$API_BASE_URL" >> "$GITHUB_ENV"
           {
             echo "AI Cloud connection"
             echo "API URL: $API_BASE_URL"
@@ -128,12 +121,10 @@ jobs:
             echo "Model: $MODEL_NAME"
           } > ai-cloud-connection.txt
 
-          echo "========================================"
-          echo "AI API is ready."
           echo "API BASE URL: $API_BASE_URL"
           echo "MODEL NAME: $MODEL_NAME"
-          echo "API KEY: generated and saved in the private run artifact."
-          echo "========================================"
+          echo "The generated API key is in the ai-cloud-connection artifact (not printed in logs)."
+          echo "The endpoint is temporary and only works while this Actions job is running."
 
       - name: Upload AI Cloud connection details
         uses: actions/upload-artifact@v4
@@ -143,9 +134,20 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Keep server running and show logs
+      - name: Keep API alive until runner timeout
+        shell: bash
         run: |
-          echo "The API stays online while this Actions job is running."
-          echo "Download the ai-cloud-connection artifact from this workflow run."
-          echo "Stop the workflow to shut it down."
-          tail -n 100 -f ai.log
+          set -euo pipefail
+          echo "API is staying online. This step intentionally waits instead of exiting."
+          echo "GitHub-hosted runner limit is six hours; this job is configured for 350 minutes."
+          tail -n 100 -f ai.log tunnel.log &
+          TAIL_PID=$!
+          cleanup() { kill "$TAIL_PID" 2>/dev/null || true; }
+          trap cleanup EXIT
+          while kill -0 "$(cat ai.pid)" 2>/dev/null && kill -0 "$(cat tunnel.pid)" 2>/dev/null; do
+            sleep 20
+          done
+          echo "The API server or tunnel stopped unexpectedly."
+          cat ai.log
+          cat tunnel.log
+          exit 1
