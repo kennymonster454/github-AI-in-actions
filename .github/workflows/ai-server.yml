@@ -1,0 +1,117 @@
+name: Run Cloud GGUF AI
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_url:
+        description: "Direct URL to a GGUF model file"
+        required: true
+        type: string
+      context_size:
+        description: "Context size"
+        required: false
+        default: "2048"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ai-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check API secret
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+        run: |
+          if [ -z "$AI_API_KEY" ]; then
+            echo "::error::Add a repository secret named AI_API_KEY before running this workflow."
+            exit 1
+          fi
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake curl
+
+      - name: Download GGUF
+        env:
+          MODEL_URL: ${{ inputs.model_url }}
+        run: |
+          curl -fL --retry 3 "$MODEL_URL" -o model.gguf
+          test -s model.gguf
+
+      - name: Build llama.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp
+          cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build llama.cpp/build --config Release -j2 --target llama-server
+
+      - name: Start llama.cpp API
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          CONTEXT_SIZE: ${{ inputs.context_size }}
+        run: |
+          nohup ./llama.cpp/build/bin/llama-server \
+            --model model.gguf \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --ctx-size "$CONTEXT_SIZE" \
+            --threads 2 \
+            --api-key "$AI_API_KEY" \
+            > ai.log 2>&1 < /dev/null &
+          echo $! > ai.pid
+
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              echo "AI server is ready."
+              exit 0
+            fi
+            if ! kill -0 "$(cat ai.pid)" 2>/dev/null; then
+              echo "AI server exited during startup."
+              cat ai.log
+              exit 1
+            fi
+            sleep 5
+          done
+
+          echo "AI server did not become ready."
+          cat ai.log
+          exit 1
+
+      - name: Start public HTTPS endpoint
+        run: |
+          curl -fL --retry 3 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o cloudflared
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --no-autoupdate \
+            --url http://127.0.0.1:8080 \
+            > tunnel.log 2>&1 < /dev/null &
+          echo $! > tunnel.pid
+
+          for i in $(seq 1 60); do
+            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+            if [ -n "$URL" ]; then
+              echo "========================================"
+              echo "AI API BASE URL: $URL/v1"
+              echo "Chat completions: $URL/v1/chat/completions"
+              echo "Authentication: Bearer token from repository secret AI_API_KEY"
+              echo "========================================"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Cloudflare tunnel did not start."
+            cat tunnel.log
+            exit 1
+          fi
+
+      - name: Keep server running and show logs
+        run: |
+          echo "The API stays online while this Actions job is running."
+          echo "Stop the workflow to shut it down."
+          tail -n 100 -f ai.log
