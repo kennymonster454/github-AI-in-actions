@@ -30,7 +30,6 @@ jobs:
         shell: bash
         run: |
           API_KEY="sk-$(openssl rand -hex 24)"
-          echo "::add-mask::$API_KEY"
           echo "AI_API_KEY=$API_KEY" >> "$GITHUB_ENV"
           echo "Generated a new API key for this run."
 
@@ -86,7 +85,7 @@ jobs:
           cat ai.log
           exit 1
 
-      - name: Start public HTTPS endpoint and create connection file
+      - name: Start public HTTPS endpoint and show connection
         env:
           MODEL_NAME: ${{ inputs.model_name }}
         shell: bash
@@ -115,24 +114,18 @@ jobs:
 
           API_BASE_URL="$URL/v1"
           {
-            echo "AI Cloud connection"
-            echo "API URL: $API_BASE_URL"
-            echo "API Key: $AI_API_KEY"
-            echo "Model: $MODEL_NAME"
-          } > ai-cloud-connection.txt
+            echo "## AI Cloud connection"
+            echo
+            echo "- **API URL:** `$API_BASE_URL`"
+            echo "- **API Key:** `$AI_API_KEY`"
+            echo "- **Model:** `$MODEL_NAME`"
+            echo
+            echo "This temporary endpoint works only while this Actions job is running (up to 350 minutes)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
+          echo "Connection details added to the GitHub Actions run summary."
           echo "API BASE URL: $API_BASE_URL"
           echo "MODEL NAME: $MODEL_NAME"
-          echo "The generated API key is in the ai-cloud-connection artifact (not printed in logs)."
-          echo "The endpoint is temporary and only works while this Actions job is running."
-
-      - name: Upload AI Cloud connection details
-        uses: actions/upload-artifact@v4
-        with:
-          name: ai-cloud-connection
-          path: ai-cloud-connection.txt
-          if-no-files-found: error
-          retention-days: 1
 
       - name: Keep API alive until runner timeout
         shell: bash
