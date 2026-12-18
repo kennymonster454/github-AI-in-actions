@@ -7,6 +7,11 @@ on:
         description: "Direct URL to a GGUF model file"
         required: true
         type: string
+      model_name:
+        description: "Model name AI Cloud should send in requests"
+        required: false
+        default: "github-ai"
+        type: string
       context_size:
         description: "Context size"
         required: false
@@ -21,14 +26,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: Check API secret
-        env:
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      - name: Generate API key
         run: |
-          if [ -z "$AI_API_KEY" ]; then
-            echo "::error::Add a repository secret named AI_API_KEY before running this workflow."
-            exit 1
-          fi
+          API_KEY="sk-$(openssl rand -hex 24)"
+          echo "::add-mask::$API_KEY"
+          echo "AI_API_KEY=$API_KEY" >> "$GITHUB_ENV"
+          echo "A fresh API key was generated for this run."
 
       - name: Install build tools
         run: |
@@ -50,11 +53,12 @@ jobs:
 
       - name: Start llama.cpp API
         env:
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
           CONTEXT_SIZE: ${{ inputs.context_size }}
+          MODEL_NAME: ${{ inputs.model_name }}
         run: |
           nohup ./llama.cpp/build/bin/llama-server \
             --model model.gguf \
+            --alias "$MODEL_NAME" \
             --host 127.0.0.1 \
             --port 8080 \
             --ctx-size "$CONTEXT_SIZE" \
@@ -80,7 +84,9 @@ jobs:
           cat ai.log
           exit 1
 
-      - name: Start public HTTPS endpoint
+      - name: Start public HTTPS endpoint and create connection file
+        env:
+          MODEL_NAME: ${{ inputs.model_name }}
         run: |
           curl -fL --retry 3 \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
@@ -91,14 +97,10 @@ jobs:
             > tunnel.log 2>&1 < /dev/null &
           echo $! > tunnel.pid
 
+          URL=""
           for i in $(seq 1 60); do
             URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
             if [ -n "$URL" ]; then
-              echo "========================================"
-              echo "AI API BASE URL: $URL/v1"
-              echo "Chat completions: $URL/v1/chat/completions"
-              echo "Authentication: Bearer token from repository secret AI_API_KEY"
-              echo "========================================"
               break
             fi
             sleep 2
@@ -110,8 +112,33 @@ jobs:
             exit 1
           fi
 
+          API_BASE_URL="$URL/v1"
+          echo "AI_API_BASE_URL=$API_BASE_URL" >> "$GITHUB_ENV"
+          {
+            echo "AI Cloud connection"
+            echo "API URL: $API_BASE_URL"
+            echo "API Key: $AI_API_KEY"
+            echo "Model: $MODEL_NAME"
+          } > ai-cloud-connection.txt
+
+          echo "========================================"
+          echo "AI API is ready."
+          echo "API BASE URL: $API_BASE_URL"
+          echo "MODEL NAME: $MODEL_NAME"
+          echo "API KEY: generated and saved in the private run artifact."
+          echo "========================================"
+
+      - name: Upload AI Cloud connection details
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-cloud-connection
+          path: ai-cloud-connection.txt
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Keep server running and show logs
         run: |
           echo "The API stays online while this Actions job is running."
+          echo "Download the ai-cloud-connection artifact from this workflow run."
           echo "Stop the workflow to shut it down."
           tail -n 100 -f ai.log
