@@ -26,6 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
+      - name: Protect generated API credentials
+        run: |
+          if [ "${{ github.event.repository.private }}" != "true" ]; then
+            echo "::error::This repository is public. Make it private before running, because the connection artifact contains the generated API key."
+            exit 1
+          fi
+
       - name: Generate API key
         run: |
           API_KEY="sk-$(openssl rand -hex 24)"
